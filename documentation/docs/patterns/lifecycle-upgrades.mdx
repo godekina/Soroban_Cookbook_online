@@ -1,7 +1,7 @@
 ---
 sidebar_position: 6
 title: Lifecycle & Upgrades
-description: Authoritative guide on contract deployment phases, versioning, and upgrade safety in Soroban.
+description: Authoritative guide on contract deployment phases, versioning, migration patterns, upgrade safety, and rollback for Soroban smart contracts.
 image: /img/soroban-social-card.png
 ---
 
@@ -20,146 +20,672 @@ In the world of immutable ledgers, contract upgrades are among the most sensitiv
 Always simulate upgrades and migrations on a local sandbox or testnet before executing on mainnet. Once state is corrupted on-chain, recovery is often impossible.
 </Callout>
 
-## The Contract Lifecycle Model
-
-A healthy protocol moves through distinct phases, each with specific entry and exit criteria.
-
-### 1. Build & Audit (Local)
-- **Criteria:** Code is feature-complete and passes all unit/integration tests.
-- **Action:** Internal or external security audit of the Wasm bytecode and source logic.
-- **Exit:** No high-severity issues remain.
-
-### 2. Staging (Testnet)
-- **Criteria:** Deployment of the exact audited bytecode to a live network environment.
-- **Action:** Manual QA, integration testing with front-end, and "chaos testing" (e.g., simulating high load).
-- **Exit:** Contract behaves as expected in a multi-user environment.
-
-### 3. Production Deployment (Mainnet)
-- **Criteria:** Final verification of initialization arguments and governance keys.
-- **Action:** Atomic deployment and initialization.
-- **Exit:** Success events emitted; state invariants verified.
-
-### 4. Monitoring & Maintenance
-- **Criteria:** Ongoing operation.
-- **Action:** Monitoring events, transaction volume, and potential anomalies.
-- **Exit:** Identification of a bug or requirement for a feature upgrade.
-
-### 5. Deprecation
-- **Criteria:** A newer version is ready or the feature is sunset.
-- **Action:** "Sunset" phase where new deposits are disabled but withdrawals remain open.
-- **Exit:** All funds removed; storage entries deleted where possible.
+**Contents:**
+1. [Lifecycle Model](#1-the-contract-lifecycle-model)
+2. [Governance & Authority](#2-governance--authority)
+3. [Versioning Strategy](#3-versioning-strategy)
+4. [Upgrade Patterns](#4-upgrade-patterns)
+5. [Migration Patterns](#5-migration-patterns)
+6. [Concrete Migration Scenarios](#6-concrete-migration-scenarios)
+7. [Safety Checklists](#7-safety-checklists)
+8. [Rollback & Recovery](#8-rollback--recovery)
 
 ---
 
-## Governance & Authority
+## 1. The Contract Lifecycle Model
 
-Upgrades must be protected by strict access control. In Soroban, the `upgrade` function should typically require the authorization of an admin or a decentralized governance body.
+A healthy protocol moves through distinct phases. Each has specific entry and exit criteria. Do not skip phases under time pressure — the cost of a production incident always exceeds the cost of the skipped gate.
+
+| Phase | Environment | Entry criteria | Exit criteria |
+|---|---|---|---|
+| Build & Audit | Local / CI | Feature-complete, all tests pass | No high-severity findings remain |
+| Staging | Testnet | Audited bytecode, governance keys ready | All functions validated, chaos tests pass |
+| Production | Mainnet | Staging sign-off, pre-deploy checklist complete | Contract live, monitoring active |
+| Maintenance | Mainnet | Ongoing operation | Bug found or feature upgrade required |
+| Deprecation | Mainnet | Successor version live | All funds withdrawn, storage cleaned up |
+
+### Environment strategy
+
+- **Local sandbox** (`stellar-quickstart` or `soroban-cli` local mode) — unit and integration tests, fast iteration.
+- **Testnet** — end-to-end validation with realistic network conditions. Treat testnet like mainnet operationally.
+- **Mainnet** — production only. Every deployment here is permanent.
+
+> For detailed mainnet deployment procedures, pre-deploy checklists, and post-deploy monitoring, see [Deploy to Mainnet](../getting-started/deploy-mainnet.md). This guide focuses on upgrade, migration, and lifecycle governance.
+
+---
+
+## 2. Governance & Authority
+
+Upgrades must be protected by strict access control. A compromised or lost admin key is an existential risk to your protocol.
+
+### Admin key tiers
+
+| Tier | Custodian | Use case |
+|---|---|---|
+| Deployer key | Temporary hot wallet | Deploy + initialize only; retire after init |
+| Operational admin | Hardware wallet (Ledger/Trezor) | Day-to-day parameter changes |
+| Upgrade admin | Multi-sig (2-of-3 or higher) | Wasm upgrades, admin transfers |
+| Emergency admin | Multi-sig with different signers | Pause, freeze, emergency rollback |
+
+Never use the same key for deployment and for ongoing governance. The deployer key should be retired — or its admin rights transferred — immediately after initialization.
+
+### Timelocked governance
+
+For high-value protocols, wrap upgrade authority in a timelock so users can exit if they disagree with a pending change.
 
 ```rust
-#[contractimpl]
-impl MyContract {
-    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
-        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
-        admin.require_auth(); // Ensure only the authorized admin can upgrade
+#![no_std]
+use soroban_sdk::{contract, contracterror, contractimpl, contracttype, Address, BytesN, Env};
 
-        env.deployer().update_current_contract_wasm(new_wasm_hash);
+const TIMELOCK_SECONDS: u64 = 7 * 24 * 3600; // 7-day delay
+
+#[contracttype]
+#[derive(Clone)]
+pub enum DataKey {
+    Admin,
+    PendingUpgrade,
+    UpgradeUnlockTime,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct PendingUpgrade {
+    pub new_wasm_hash: BytesN<32>,
+    pub proposed_by: Address,
+}
+
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
+pub enum Error {
+    Unauthorised      = 1,
+    NoUpgradePending  = 2,
+    TimelockNotMet    = 3,
+    AlreadyPending    = 4,
+}
+
+#[contract]
+pub struct GovernedContract;
+
+#[contractimpl]
+impl GovernedContract {
+    /// Initialise the contract and set the admin.
+    pub fn initialize(env: Env, admin: Address) {
+        assert!(
+            !env.storage().instance().has(&DataKey::Admin),
+            "already initialized"
+        );
+        env.storage().instance().set(&DataKey::Admin, &admin);
+    }
+
+    /// Propose an upgrade. Starts the timelock countdown.
+    pub fn propose_upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), Error> {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+
+        if env.storage().instance().has(&DataKey::PendingUpgrade) {
+            return Err(Error::AlreadyPending);
+        }
+
+        let unlock_time = env.ledger().timestamp() + TIMELOCK_SECONDS;
+        env.storage().instance().set(
+            &DataKey::PendingUpgrade,
+            &PendingUpgrade { new_wasm_hash, proposed_by: admin },
+        );
+        env.storage().instance().set(&DataKey::UpgradeUnlockTime, &unlock_time);
+        Ok(())
+    }
+
+    /// Execute a previously proposed upgrade after the timelock expires.
+    pub fn execute_upgrade(env: Env) -> Result<(), Error> {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+
+        let pending: PendingUpgrade = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingUpgrade)
+            .ok_or(Error::NoUpgradePending)?;
+
+        let unlock_time: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::UpgradeUnlockTime)
+            .unwrap();
+
+        if env.ledger().timestamp() < unlock_time {
+            return Err(Error::TimelockNotMet);
+        }
+
+        // Clear the pending proposal before executing (checks-effects).
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        env.storage().instance().remove(&DataKey::UpgradeUnlockTime);
+
+        env.deployer()
+            .update_current_contract_wasm(pending.new_wasm_hash);
+        Ok(())
+    }
+
+    /// Cancel a pending upgrade (admin only, before timelock expires).
+    pub fn cancel_upgrade(env: Env) -> Result<(), Error> {
+        let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+        admin.require_auth();
+
+        if !env.storage().instance().has(&DataKey::PendingUpgrade) {
+            return Err(Error::NoUpgradePending);
+        }
+
+        env.storage().instance().remove(&DataKey::PendingUpgrade);
+        env.storage().instance().remove(&DataKey::UpgradeUnlockTime);
+        Ok(())
     }
 }
 ```
 
-<Callout variant="tip" title="Governance Best Practice">
-For high-value protocols, avoid single-key admin accounts. Use a multi-signature account or a DAO with a mandatory timelock (e.g., 7 days) to allow users to exit if they disagree with a pending upgrade.
+<Callout variant="tip" title="Governance best practice">
+For protocols with significant TVL, use at minimum a 2-of-3 multi-sig as the upgrade admin and a 7-day timelock. This gives users time to react to proposed changes and removes single-point-of-failure risk.
+</Callout>
+
+### Emergency pause
+
+Every production contract that holds user funds should implement a circuit breaker:
+
+```rust
+pub fn set_paused(env: Env, paused: bool) {
+    let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+    admin.require_auth();
+    env.storage().instance().set(&Symbol::new(&env, "paused"), &paused);
+}
+
+/// Call at the top of every state-mutating function.
+fn assert_not_paused(env: &Env) {
+    let paused: bool = env
+        .storage()
+        .instance()
+        .get(&Symbol::new(env, "paused"))
+        .unwrap_or(false);
+    assert!(!paused, "contract is paused");
+}
+```
+
+---
+
+## 3. Versioning Strategy
+
+Track schema versions explicitly in storage. This is the foundation of safe lazy migration.
+
+```rust
+#[contracttype]
+#[derive(Clone)]
+pub enum DataKey {
+    SchemaVersion, // u32 — bumped every time storage layout changes
+    // ... other keys
+}
+
+const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+pub fn schema_version(env: Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::SchemaVersion)
+        .unwrap_or(1) // contracts deployed before versioning introduced default to v1
+}
+```
+
+### Version field rules
+
+- Bump `CURRENT_SCHEMA_VERSION` in every PR that changes storage layout.
+- Never reuse a version number.
+- Write a migration path for every version bump (see [§5](#5-migration-patterns)).
+- Keep a changelog of what changed between each version in the contract source.
+
+### Compatibility matrix
+
+Document the compatibility between contract versions and your client SDK in your project README or changelog:
+
+| Contract schema | Client SDK | Compatible |
+|---|---|---|
+| v1 | SDK ≤ 1.2 | ✅ |
+| v2 | SDK ≥ 1.3 | ✅ |
+| v2 | SDK ≤ 1.2 | ❌ New fields unreadable |
+
+---
+
+## 4. Upgrade Patterns
+
+Soroban supports in-place Wasm replacement: the contract ID and all stored state are preserved; only the executable logic changes.
+
+### The Wasm Update Pattern
+
+```rust
+pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
+    let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+    admin.require_auth();
+    env.deployer().update_current_contract_wasm(new_wasm_hash);
+}
+```
+
+**Use when:** fixing a bug or adding features without changing the contract address or storage shape.
+
+**Avoid when:** the new logic is fundamentally incompatible with existing storage (prefer a new contract with a migration path).
+
+### CLI procedure
+
+```bash
+# 1. Build the patched contract
+stellar contract build
+
+# 2. Upload the new Wasm — this returns the new Wasm hash
+NEW_HASH=$(stellar contract upload \
+  --wasm target/wasm32-unknown-unknown/release/my_contract.optimized.wasm \
+  --source admin-wallet \
+  --network mainnet)
+
+echo "New Wasm hash: $NEW_HASH"
+
+# 3. Simulate the upgrade transaction before executing
+stellar contract invoke \
+  --id "$CONTRACT_ID" \
+  --source admin-wallet \
+  --network mainnet \
+  --sim-only \
+  -- upgrade --new_wasm_hash "$NEW_HASH"
+
+# 4. Execute the upgrade
+stellar contract invoke \
+  --id "$CONTRACT_ID" \
+  --source admin-wallet \
+  --network mainnet \
+  -- upgrade --new_wasm_hash "$NEW_HASH"
+```
+
+Always run `--sim-only` first. A simulation failure on mainnet costs nothing; a failed upgrade transaction may leave the contract in an inconsistent state.
+
+---
+
+## 5. Migration Patterns
+
+When the Wasm upgrade changes storage types or layout, the existing on-chain data must be migrated.
+
+### Lazy migration (recommended)
+
+Migrate individual entries on first access. Gas cost is spread across many transactions and there is no risk of hitting transaction size limits.
+
+```rust
+#[contracttype]
+#[derive(Clone)]
+pub struct AccountV1 {
+    pub balance: i128,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct AccountV2 {
+    pub balance: i128,
+    pub rewards_earned: i128, // new field in v2
+    pub schema_version: u32,
+}
+
+/// Reads an account, transparently migrating v1 → v2 on first access.
+fn load_account(env: &Env, user: &Address) -> AccountV2 {
+    // Try reading as v2 first (fast path after migration).
+    if let Some(v2) = env.storage().persistent().get::<_, AccountV2>(&DataKey::Account(user.clone())) {
+        if v2.schema_version == 2 {
+            return v2;
+        }
+    }
+
+    // Fall back to v1 and upgrade.
+    let v1: AccountV1 = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Account(user.clone()))
+        .expect("account not found");
+
+    let v2 = AccountV2 {
+        balance: v1.balance,
+        rewards_earned: 0,
+        schema_version: 2,
+    };
+
+    // Persist the upgraded entry immediately.
+    env.storage()
+        .persistent()
+        .set(&DataKey::Account(user.clone()), &v2);
+
+    v2
+}
+```
+
+### Eager migration
+
+Migrate all entries in a single administrative transaction. Only suitable for small, fixed-size datasets (e.g., global config, a handful of admin addresses).
+
+```rust
+/// One-time migration called by admin immediately after upgrading the Wasm.
+/// Safe only for small datasets — large datasets will exceed transaction limits.
+pub fn migrate_v1_to_v2(env: Env, users: Vec<Address>) {
+    let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+    admin.require_auth();
+
+    let current: u32 = env
+        .storage()
+        .instance()
+        .get(&DataKey::SchemaVersion)
+        .unwrap_or(1);
+    assert_eq!(current, 1, "migration already applied or wrong starting version");
+
+    for user in users.iter() {
+        if let Some(v1) = env
+            .storage()
+            .persistent()
+            .get::<_, AccountV1>(&DataKey::Account(user.clone()))
+        {
+            let v2 = AccountV2 {
+                balance: v1.balance,
+                rewards_earned: 0,
+                schema_version: 2,
+            };
+            env.storage()
+                .persistent()
+                .set(&DataKey::Account(user.clone()), &v2);
+        }
+    }
+
+    env.storage()
+        .instance()
+        .set(&DataKey::SchemaVersion, &2_u32);
+}
+```
+
+<Callout variant="warning" title="Eager migration limits">
+Soroban transactions have a finite resource budget. Attempting to iterate over thousands of entries in one call will fail. Prefer lazy migration for any dataset with more than a few dozen entries.
 </Callout>
 
 ---
 
-## Upgrade Patterns
+## 6. Concrete Migration Scenarios
 
-Soroban provides native support for updating contract logic while preserving the contract ID and storage.
+### Scenario 1: Adding a new state field
 
-### The Wasm Update Pattern
-The most common way to upgrade is to call `env.deployer().update_current_contract_wasm()`. This replaces the contract's executable code with the bytecode associated with the provided Wasm hash.
+**Situation:** You need to add a `last_activity: u64` field to every user account.
 
-- **Use when:** You need to fix a bug or add features without changing the contract's address.
-- **Avoid when:** You need to change the fundamental architecture or storage model in a way that is incompatible with existing state.
-
----
-
-## State Migration Patterns
-
-When you upgrade logic, you often need to evolve the data structures in storage.
-
-### 1. Lazy Migration (Recommended)
-Upgrade individual storage entries only when they are accessed. This spreads the gas cost over many transactions and avoids hitting gas limits.
+**Approach:** Lazy migration — no eager pass needed.
 
 ```rust
 #[contracttype]
-pub enum AccountState {
-    V1(AccountV1),
-    V2(AccountV2),
+#[derive(Clone)]
+pub struct AccountV1 { pub balance: i128 }
+
+#[contracttype]
+#[derive(Clone)]
+pub struct AccountV2 {
+    pub balance: i128,
+    pub last_activity: u64,
+    pub schema_version: u32,
 }
 
-pub fn get_account_v2(env: &Env, user: Address) -> AccountV2 {
-    let state: AccountState = env.storage().persistent().get(&user).unwrap();
-    match state {
-        AccountState::V1(v1) => {
-            let upgraded = AccountV2 {
+fn load_account_v2(env: &Env, user: &Address) -> AccountV2 {
+    match env.storage().persistent().get::<_, AccountV2>(&DataKey::Account(user.clone())) {
+        Some(v2) if v2.schema_version == 2 => v2,
+        _ => {
+            let v1: AccountV1 = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Account(user.clone()))
+                .unwrap_or(AccountV1 { balance: 0 });
+            AccountV2 {
                 balance: v1.balance,
-                rewards: 0, // Initialize new field
-            };
-            // Save the upgraded state back to storage
-            env.storage().persistent().set(&user, &AccountState::V2(upgraded.clone()));
-            upgraded
+                last_activity: env.ledger().timestamp(),
+                schema_version: 2,
+            }
         }
-        AccountState::V2(v2) => v2,
     }
 }
 ```
 
-### 2. Eager Migration
-Perform the entire migration in a single transaction or a series of transactions.
-- **Risk:** High gas consumption. May fail if the dataset is too large.
-- **Best for:** Small, fixed-size datasets (e.g., global configuration).
+**Risk:** Low. Adding a field with a sensible default is always backward-safe.
 
 ---
 
-## Safety Checklists
+### Scenario 2: Changing a data type in storage
 
-### Pre-Upgrade Checklist
-- [ ] Bytecode hash of the new Wasm is verified.
-- [ ] New storage types are backward-compatible (or migration is planned).
-- [ ] Initialization logic for new fields is tested.
-- [ ] Upgrade transaction has been simulated on a Testnet fork.
-- [ ] Governance keys are active and accessible.
+**Situation:** The `balance` field needs to change from `i64` to `i128` to support larger token amounts.
 
-### Post-Upgrade Verification
-- [ ] Smoke tests pass (basic deposits/withdrawals).
-- [ ] State invariants remain valid (e.g., Total Supply = sum of Balances).
-- [ ] Version markers in storage have been updated.
-- [ ] Events are being emitted correctly.
+**Approach:** Lazy migration with explicit version check.
+
+```rust
+#[contracttype]
+#[derive(Clone)]
+pub struct BalanceV1 { pub amount: i64 }
+
+#[contracttype]
+#[derive(Clone)]
+pub struct BalanceV2 { pub amount: i128, pub schema_version: u32 }
+
+fn load_balance_v2(env: &Env, user: &Address) -> BalanceV2 {
+    // Try v2 first.
+    if let Some(v2) = env
+        .storage()
+        .persistent()
+        .get::<_, BalanceV2>(&DataKey::Balance(user.clone()))
+    {
+        if v2.schema_version == 2 {
+            return v2;
+        }
+    }
+    // Deserialize as v1, widen type, persist as v2.
+    let v1: BalanceV1 = env
+        .storage()
+        .persistent()
+        .get(&DataKey::Balance(user.clone()))
+        .unwrap_or(BalanceV1 { amount: 0 });
+    let v2 = BalanceV2 {
+        amount: v1.amount as i128,
+        schema_version: 2,
+    };
+    env.storage()
+        .persistent()
+        .set(&DataKey::Balance(user.clone()), &v2);
+    v2
+}
+```
+
+**Risk:** Medium. Narrowing a type (i128 → i64) is dangerous; widening is safe. Verify no value exceeds the new bounds before deploying.
 
 ---
 
-## Rollback & Recovery
+### Scenario 3: Renaming / restructuring storage keys
 
-If an upgrade introduces a critical flaw, you must have a plan to recover.
+**Situation:** The `DataKey::UserData(Address)` key is being split into `DataKey::Balance(Address)` and `DataKey::Metadata(Address)`.
 
-1.  **Immutable Fallback:** If the contract is truly immutable, you cannot upgrade. Your only "rollback" is to deploy a new contract and ask users to migrate.
-2.  **Logic Rollback:** Call `upgrade` again with the hash of the *previous* stable Wasm bytecode.
-3.  **Emergency Pause:** Include a "Circuit Breaker" to halt operations while you diagnose and fix a failed upgrade.
+**Approach:** Lazy migration with a compatibility shim.
+
+```rust
+#[contracttype]
+#[derive(Clone)]
+pub struct LegacyUserData {
+    pub balance: i128,
+    pub username: soroban_sdk::String,
+}
+
+fn migrate_user_if_needed(env: &Env, user: &Address) {
+    // Skip if already migrated.
+    if env.storage().persistent().has(&DataKey::Balance(user.clone())) {
+        return;
+    }
+    // Read from old key.
+    if let Some(legacy) = env
+        .storage()
+        .persistent()
+        .get::<_, LegacyUserData>(&DataKey::UserData(user.clone()))
+    {
+        // Write to new split keys.
+        env.storage()
+            .persistent()
+            .set(&DataKey::Balance(user.clone()), &legacy.balance);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Metadata(user.clone()), &legacy.username);
+        // Remove old key to reclaim ledger space.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::UserData(user.clone()));
+    }
+}
+```
+
+**Risk:** Medium. Call `migrate_user_if_needed` at the top of every function that reads user state. Remove the shim code in the following schema version after all entries are confirmed migrated.
 
 ---
 
-## Summary Checklist
+### Scenario 4: Deprecating a feature with state cleanup
 
-- [ ] I have a clearly defined lifecycle for my contract.
-- [ ] My `upgrade` function is protected by `require_auth`.
-- [ ] I have chosen between Lazy and Eager migration for state changes.
-- [ ] I have a verified rollback procedure.
-- [ ] I have completed the pre-upgrade checklist on Testnet.
+**Situation:** The rewards system is being removed. Old reward balances should be zeroed and storage reclaimed.
 
-## Related Topics
+**Approach:** Eager pass over known users (call in batches if the list is large), then remove the rewards key.
 
-- [Optimization Playbook](./optimization-playbook.mdx)
-- [Designing Custom Types](./custom-types.mdx)
-- [Storage Concepts](../concepts/storage.md)
+```rust
+pub fn deprecate_rewards(env: Env, users: Vec<Address>) {
+    let admin: Address = env.storage().instance().get(&DataKey::Admin).unwrap();
+    admin.require_auth();
+
+    for user in users.iter() {
+        // Remove the rewards entry — reclaims ledger storage rent.
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Rewards(user.clone()));
+    }
+}
+```
+
+Call this function in batches of ~50 users per transaction to stay within resource limits. Mark users as processed in a separate tracking key to make batches idempotent.
+
+**Risk:** Low if rewards have no monetary value. High if rewards can be converted to tokens — settle all conversions before removing the data.
+
+---
+
+### Scenario 5: Emergency rollback after a failed upgrade
+
+**Situation:** An upgrade shipped a bug that causes `withdraw` to revert for all users.
+
+**Procedure:**
+
+```bash
+# 1. Pause the contract immediately to prevent further damage.
+stellar contract invoke \
+  --id "$CONTRACT_ID" \
+  --source admin-wallet \
+  --network mainnet \
+  -- set_paused --paused true
+
+# 2. Upload the last known-good Wasm (keep prior versions archived).
+PREV_HASH=$(stellar contract upload \
+  --wasm releases/v1.2.3/my_contract.optimized.wasm \
+  --source admin-wallet \
+  --network mainnet)
+
+# 3. Simulate the rollback.
+stellar contract invoke \
+  --id "$CONTRACT_ID" \
+  --source admin-wallet \
+  --network mainnet \
+  --sim-only \
+  -- upgrade --new_wasm_hash "$PREV_HASH"
+
+# 4. Execute the rollback.
+stellar contract invoke \
+  --id "$CONTRACT_ID" \
+  --source admin-wallet \
+  --network mainnet \
+  -- upgrade --new_wasm_hash "$PREV_HASH"
+
+# 5. Unpause and verify.
+stellar contract invoke \
+  --id "$CONTRACT_ID" \
+  --source admin-wallet \
+  --network mainnet \
+  -- set_paused --paused false
+
+# 6. Smoke-test a withdrawal on mainnet.
+stellar contract invoke \
+  --id "$CONTRACT_ID" \
+  --source test-wallet \
+  --network mainnet \
+  -- withdraw --amount 1
+```
+
+<Callout variant="error" title="Archive every release Wasm">
+Store the optimized `.wasm` file and its SHA-256 hash for every production release in version control or an artifact store. Without the prior Wasm file you cannot roll back.
+</Callout>
+
+---
+
+## 7. Safety Checklists
+
+### Pre-upgrade checklist
+
+- [ ] New Wasm tested on a local sandbox against a copy of mainnet state (if feasible).
+- [ ] New Wasm deployed and tested on testnet.
+- [ ] `sha256sum` of the new Wasm artifact recorded.
+- [ ] Storage changes identified and migration path written.
+- [ ] Migration code tested for every affected data type.
+- [ ] `--sim-only` upgrade transaction passes on mainnet.
+- [ ] Governance keys (hardware wallet / multi-sig) accessible and verified.
+- [ ] Rollback Wasm hash and procedure documented.
+- [ ] Monitoring and alerts active.
+- [ ] Team notified; incident response contact list ready.
+
+### Post-upgrade verification
+
+- [ ] `schema_version` storage entry reads the expected new value.
+- [ ] Smoke tests pass: deposit, withdraw, admin function.
+- [ ] Events emitted as expected (no missing or duplicated events).
+- [ ] Storage invariants hold: e.g., sum of balances equals total supply.
+- [ ] No unexpected error spikes in transaction failure rate.
+- [ ] Block explorer shows contract activity resuming normally.
+
+---
+
+## 8. Rollback & Recovery
+
+### Logic rollback (upgradeable contracts)
+
+Call `upgrade` with the hash of the previous stable Wasm. This is instantaneous and preserves all storage. It does not undo any state mutations made by the buggy version — those require a separate migration.
+
+### Immutable fallback (non-upgradeable contracts)
+
+If the contract is truly immutable, your options are:
+
+1. **Deploy a successor contract** with the fix and a migration helper that reads state from the old contract address.
+2. **Token-level mitigations** — revoke allowances or approvals at the SAC level if the bug is in token handling.
+3. **Community coordination** — announce the issue and ask users to withdraw via any safe path that remains.
+
+### State corruption recovery
+
+If the buggy upgrade corrupted storage entries:
+
+1. Write a migration function in the rollback Wasm that reads the corrupted entries and applies a repair.
+2. Deploy the rollback Wasm.
+3. Call the repair migration as admin.
+4. Verify invariants.
+5. Deploy the fixed forward Wasm once the repair is confirmed.
+
+### Compatibility during transition
+
+If clients are still using the old ABI while the contract is upgraded:
+
+- Keep deprecated entry points in the new Wasm and route them to the new implementation.
+- Remove them only in the next schema version bump, after confirming all clients have migrated.
+- Document the deprecation timeline publicly so integrators can plan.
+
+---
+
+## Related topics
+
+- [Deploy to Mainnet](../getting-started/deploy-mainnet.md) — full deployment checklist and monitoring
+- [Storage Patterns](../concepts/storage.md) — choosing between instance, persistent, and temporary storage
+- [Authorization](../concepts/authorization.md) — protecting admin functions
+- [Security Fundamentals](../security/fundamentals.md) — vulnerability classes and mitigations
+- [Optimization Playbook](./optimization-playbook.mdx) — gas and resource management
+- [Custom Types](./custom-types.mdx) — designing storage-safe data structures
